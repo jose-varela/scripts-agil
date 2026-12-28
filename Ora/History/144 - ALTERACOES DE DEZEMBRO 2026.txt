@@ -76,6 +76,11 @@ CREATE TABLE PERFIS_REGRAS (
 );
 -- fim bloco
 
+-- Indice da FK: sem ele, excluir um perfil bloqueia a tabela PERFIS_REGRAS
+-- inteira e espera qualquer gravacao de regra ainda nao confirmada.
+CREATE INDEX PERFIS_REGRAS_I1 ON PERFIS_REGRAS (ID_PERFIL);
+-- fim bloco
+
 --
 -- PERFIS_REGRAS_RESULT
 -- Condicoes de resultado anterior da regra, combinadas em E com o resto dela:
