@@ -1,0 +1,219 @@
+-- >>> sugestao-perfis-exames inicio
+--
+-- Sugestao de perfis de exames por condicao do paciente.
+-- Contexto: feature sugestao-perfis-exames (repositorio do AGIL,
+-- docs/sprintx/features/sugestao-perfis-exames). O perfil de exames (blocos de
+-- perfis do script 141, que precisam estar aplicados antes deste) ganha regras:
+-- faixa etaria, sexo, so particular, "nao fez ha N meses" e condicoes de
+-- resultado anterior. O Atendimento mostra ao atendente os perfis cujas regras
+-- valem para o paciente; nada e inserido sozinho. A condicao de resultado so
+-- vale com a chave INTEGRACOES_CFG ATENDIMENTO/PERFIS_SUGESTAO_RESULTADO = 'S';
+-- este script grava 'N' e nao liga a chave.
+--
+-- PERFIS_EXAMES.TEXTO_PACIENTE
+-- Texto do perfil para o paciente (o que o agendamento do eXperience mostra).
+-- Gravado por PRC_PERFIS_EXAMES_TEXTO: PRC_PERFIS_EXAMES nao muda, e o
+-- executavel antigo continua chamando a mesma assinatura.
+--
+ALTER TABLE PERFIS_EXAMES ADD TEXTO_PACIENTE VARCHAR2(2000);
+-- fim bloco
+
+-- O ALTER TABLE invalida PRC_PERFIS_EXAMES (o banco recompila na proxima
+-- chamada); recompilar aqui deixa o bloco sem objeto INVALID.
+ALTER PROCEDURE PRC_PERFIS_EXAMES COMPILE;
+-- fim bloco
+
+create or replace
+PROCEDURE PRC_PERFIS_EXAMES_TEXTO(V_ID_PERFIL       IN PERFIS_EXAMES.ID_PERFIL%TYPE,
+                                  V_TEXTO_PACIENTE  IN PERFIS_EXAMES.TEXTO_PACIENTE%TYPE) IS
+BEGIN
+  UPDATE PERFIS_EXAMES
+     SET TEXTO_PACIENTE = V_TEXTO_PACIENTE
+   WHERE ID_PERFIL = V_ID_PERFIL;
+  COMMIT WORK;
+END PRC_PERFIS_EXAMES_TEXTO;
+/
+-- fim bloco
+
+--
+-- PERFIS_REGRAS
+-- Regras de sugestao do perfil. As regras de um perfil combinam em OU; dentro
+-- de uma regra, tudo o que estiver preenchido combina em E. Campo vazio nao
+-- restringe.
+--   IDADE_MINIMA/UNIDADE_MINIMA  idade minima, inclusiva (A anos, M meses, D dias)
+--   IDADE_MAXIMA/UNIDADE_MAXIMA  idade maxima, exclusiva, na mesma convencao
+--   SEXO                         M ou F; vazio aceita qualquer sexo
+--   SO_PARTICULAR                S: so sugere em atendimento particular
+--   NAO_FEZ_MESES                so sugere os exames do perfil que o paciente
+--                                nao fez nos ultimos N meses
+--   STATUS                       A ativa, I inativa (nao sugere)
+-- Apagar o perfil apaga as regras dele.
+--
+CREATE SEQUENCE SEQ_PERFIL_REGRA START WITH 1 INCREMENT BY 1 MAXVALUE 999999999 NOCACHE NOCYCLE;
+-- fim bloco
+
+CREATE TABLE PERFIS_REGRAS (
+  ID_REGRA        NUMBER(9)      NOT NULL,
+  ID_PERFIL       NUMBER(9)      NOT NULL,
+  MOTIVO          VARCHAR2(120)  NOT NULL,
+  STATUS          CHAR(1)        DEFAULT 'A' NOT NULL,
+  IDADE_MINIMA    NUMBER(4),
+  UNIDADE_MINIMA  CHAR(1),
+  IDADE_MAXIMA    NUMBER(4),
+  UNIDADE_MAXIMA  CHAR(1),
+  SEXO            CHAR(1),
+  SO_PARTICULAR   CHAR(1)        DEFAULT 'S' NOT NULL,
+  NAO_FEZ_MESES   NUMBER(3),
+  DATA_CAD        DATE           DEFAULT SYSDATE NOT NULL,
+  USUARIO_CAD     VARCHAR2(30),
+  CONSTRAINT PERFIS_REGRAS_PK PRIMARY KEY (ID_REGRA),
+  CONSTRAINT PERFIS_REGRAS_PERFIL_FK FOREIGN KEY (ID_PERFIL) REFERENCES PERFIS_EXAMES (ID_PERFIL) ON DELETE CASCADE,
+  CONSTRAINT PERFIS_REGRAS_STATUS_CK CHECK (STATUS IN ('A', 'I')),
+  CONSTRAINT PERFIS_REGRAS_UNID_MIN_CK CHECK (UNIDADE_MINIMA IN ('A', 'M', 'D')),
+  CONSTRAINT PERFIS_REGRAS_UNID_MAX_CK CHECK (UNIDADE_MAXIMA IN ('A', 'M', 'D')),
+  CONSTRAINT PERFIS_REGRAS_SEXO_CK CHECK (SEXO IN ('M', 'F')),
+  CONSTRAINT PERFIS_REGRAS_PARTIC_CK CHECK (SO_PARTICULAR IN ('S', 'N'))
+);
+-- fim bloco
+
+-- Indice da FK: sem ele, excluir um perfil bloqueia a tabela PERFIS_REGRAS
+-- inteira e espera qualquer gravacao de regra ainda nao confirmada.
+CREATE INDEX PERFIS_REGRAS_I1 ON PERFIS_REGRAS (ID_PERFIL);
+-- fim bloco
+
+--
+-- PERFIS_REGRAS_RESULT
+-- Condicoes de resultado anterior da regra, combinadas em E com o resto dela:
+-- o resultado liberado mais recente da VARIAVEL no exame do MNEMONICO, nos
+-- ultimos MESES meses, comparado com VALOR pelo OPERADOR (GT maior, GE maior ou
+-- igual, LT menor, LE menor ou igual, EQ igual, CT contem o texto). Sem
+-- resultado na janela, a condicao nao vale. Apagar a regra apaga as condicoes.
+--
+CREATE TABLE PERFIS_REGRAS_RESULT (
+  ID_REGRA   NUMBER(9)     NOT NULL,
+  ORDEM      NUMBER(3)     NOT NULL,
+  MNEMONICO  VARCHAR2(7)   NOT NULL,
+  VARIAVEL   NUMBER(9)     NOT NULL,
+  OPERADOR   VARCHAR2(2)   NOT NULL,
+  VALOR      VARCHAR2(60)  NOT NULL,
+  MESES      NUMBER(3)     NOT NULL,
+  CONSTRAINT PERFIS_REGRAS_RESULT_PK PRIMARY KEY (ID_REGRA, ORDEM),
+  CONSTRAINT PERFIS_REGRAS_RESULT_REGRA_FK FOREIGN KEY (ID_REGRA) REFERENCES PERFIS_REGRAS (ID_REGRA) ON DELETE CASCADE,
+  CONSTRAINT PERFIS_REGRAS_RESULT_MNEMO_FK FOREIGN KEY (MNEMONICO) REFERENCES PROCEDIMENTOS (MNEMONICO),
+  CONSTRAINT PERFIS_REGRAS_RESULT_OPER_CK CHECK (OPERADOR IN ('GT', 'GE', 'LT', 'LE', 'EQ', 'CT'))
+);
+-- fim bloco
+
+--
+-- PERFIS_SUGESTOES_LOG
+-- Historico das sugestoes: EVENTO M quando o perfil foi mostrado ao atendente
+-- no atendimento, I quando foi inserido. Sem FK, para o historico sobreviver a
+-- exclusao do perfil e da regra. Gravado por INSERT direto, sem procedure: uma
+-- procedure com COMMIT WORK chamada no meio da edicao do atendimento
+-- efetivaria o que ainda esta pendente.
+--
+CREATE SEQUENCE SEQ_PERFIL_SUGESTAO_LOG START WITH 1 INCREMENT BY 1 MAXVALUE 999999999999 NOCACHE NOCYCLE;
+-- fim bloco
+
+CREATE TABLE PERFIS_SUGESTOES_LOG (
+  ID           NUMBER(12)    NOT NULL,
+  POSTO        NUMBER(2)     NOT NULL,
+  ATENDIMENTO  NUMBER(9)     NOT NULL,
+  ID_PERFIL    NUMBER(9)     NOT NULL,
+  ID_REGRA     NUMBER(9),
+  EVENTO       CHAR(1)       NOT NULL,
+  USUARIO      VARCHAR2(30),
+  DATA_EVENTO  DATE          DEFAULT SYSDATE NOT NULL,
+  CONSTRAINT PERFIS_SUGESTOES_LOG_PK PRIMARY KEY (ID),
+  CONSTRAINT PERFIS_SUGESTOES_LOG_EVT_CK CHECK (EVENTO IN ('M', 'I'))
+);
+-- fim bloco
+
+CREATE INDEX PERFIS_SUGESTOES_LOG_I1 ON PERFIS_SUGESTOES_LOG (POSTO, ATENDIMENTO);
+-- fim bloco
+
+-- Regra do perfil (Banco de Dados > Perfis de Exames, aba Sugestao): 1 insere
+-- com ID novo, 2 altera, 3 apaga (as condicoes vao junto). STATUS e
+-- SO_PARTICULAR vazios gravam A e S.
+create or replace
+PROCEDURE PRC_PERFIS_REGRAS(V_ID_REGRA        IN OUT PERFIS_REGRAS.ID_REGRA%TYPE,
+                            V_ID_PERFIL       IN PERFIS_REGRAS.ID_PERFIL%TYPE,
+                            V_MOTIVO          IN PERFIS_REGRAS.MOTIVO%TYPE,
+                            V_STATUS          IN PERFIS_REGRAS.STATUS%TYPE,
+                            V_IDADE_MINIMA    IN PERFIS_REGRAS.IDADE_MINIMA%TYPE,
+                            V_UNIDADE_MINIMA  IN PERFIS_REGRAS.UNIDADE_MINIMA%TYPE,
+                            V_IDADE_MAXIMA    IN PERFIS_REGRAS.IDADE_MAXIMA%TYPE,
+                            V_UNIDADE_MAXIMA  IN PERFIS_REGRAS.UNIDADE_MAXIMA%TYPE,
+                            V_SEXO            IN PERFIS_REGRAS.SEXO%TYPE,
+                            V_SO_PARTICULAR   IN PERFIS_REGRAS.SO_PARTICULAR%TYPE,
+                            V_NAO_FEZ_MESES   IN PERFIS_REGRAS.NAO_FEZ_MESES%TYPE,
+                            V_USUARIO_CAD     IN PERFIS_REGRAS.USUARIO_CAD%TYPE,
+                            V_FUNCAO          IN NUMBER) IS
+BEGIN
+  IF V_FUNCAO = 1 THEN
+     SELECT SEQ_PERFIL_REGRA.NEXTVAL INTO V_ID_REGRA FROM DUAL;
+
+     INSERT INTO PERFIS_REGRAS (ID_REGRA, ID_PERFIL, MOTIVO, STATUS, IDADE_MINIMA, UNIDADE_MINIMA,
+                                IDADE_MAXIMA, UNIDADE_MAXIMA, SEXO, SO_PARTICULAR, NAO_FEZ_MESES,
+                                DATA_CAD, USUARIO_CAD)
+       VALUES (V_ID_REGRA, V_ID_PERFIL, V_MOTIVO, NVL(V_STATUS, 'A'), V_IDADE_MINIMA, V_UNIDADE_MINIMA,
+               V_IDADE_MAXIMA, V_UNIDADE_MAXIMA, V_SEXO, NVL(V_SO_PARTICULAR, 'S'), V_NAO_FEZ_MESES,
+               SYSDATE, V_USUARIO_CAD);
+  ELSIF V_FUNCAO = 2 THEN
+     UPDATE PERFIS_REGRAS
+        SET MOTIVO = V_MOTIVO, STATUS = NVL(V_STATUS, 'A'),
+            IDADE_MINIMA = V_IDADE_MINIMA, UNIDADE_MINIMA = V_UNIDADE_MINIMA,
+            IDADE_MAXIMA = V_IDADE_MAXIMA, UNIDADE_MAXIMA = V_UNIDADE_MAXIMA,
+            SEXO = V_SEXO, SO_PARTICULAR = NVL(V_SO_PARTICULAR, 'S'), NAO_FEZ_MESES = V_NAO_FEZ_MESES
+      WHERE ID_REGRA = V_ID_REGRA;
+  ELSIF V_FUNCAO = 3 THEN
+     DELETE PERFIS_REGRAS WHERE ID_REGRA = V_ID_REGRA;
+  END IF;
+  COMMIT WORK;
+END PRC_PERFIS_REGRAS;
+/
+-- fim bloco
+
+-- Condicao de resultado da regra: 1 insere, 2 altera, 3 apaga a linha
+-- (ID_REGRA, ORDEM). Sem TRIM no mnemonico: ha procedimento antigo com espaco a
+-- esquerda (' HIVGEN').
+create or replace
+PROCEDURE PRC_PERFIS_REGRAS_RESULT(V_ID_REGRA   IN PERFIS_REGRAS_RESULT.ID_REGRA%TYPE,
+                                   V_ORDEM      IN PERFIS_REGRAS_RESULT.ORDEM%TYPE,
+                                   V_MNEMONICO  IN PERFIS_REGRAS_RESULT.MNEMONICO%TYPE,
+                                   V_VARIAVEL   IN PERFIS_REGRAS_RESULT.VARIAVEL%TYPE,
+                                   V_OPERADOR   IN PERFIS_REGRAS_RESULT.OPERADOR%TYPE,
+                                   V_VALOR      IN PERFIS_REGRAS_RESULT.VALOR%TYPE,
+                                   V_MESES      IN PERFIS_REGRAS_RESULT.MESES%TYPE,
+                                   V_FUNCAO     IN NUMBER) IS
+BEGIN
+  IF V_FUNCAO = 1 THEN
+     INSERT INTO PERFIS_REGRAS_RESULT (ID_REGRA, ORDEM, MNEMONICO, VARIAVEL, OPERADOR, VALOR, MESES)
+       VALUES (V_ID_REGRA, V_ORDEM, V_MNEMONICO, V_VARIAVEL, V_OPERADOR, V_VALOR, V_MESES);
+  ELSIF V_FUNCAO = 2 THEN
+     UPDATE PERFIS_REGRAS_RESULT
+        SET MNEMONICO = V_MNEMONICO, VARIAVEL = V_VARIAVEL, OPERADOR = V_OPERADOR,
+            VALOR = V_VALOR, MESES = V_MESES
+      WHERE ID_REGRA = V_ID_REGRA AND ORDEM = V_ORDEM;
+  ELSIF V_FUNCAO = 3 THEN
+     DELETE PERFIS_REGRAS_RESULT WHERE ID_REGRA = V_ID_REGRA AND ORDEM = V_ORDEM;
+  END IF;
+  COMMIT WORK;
+END PRC_PERFIS_REGRAS_RESULT;
+/
+-- fim bloco
+
+-- Chave da condicao de resultado anterior, desligada. Ligar ('S') so depois da
+-- liberacao do juridico; o guia de implantacao da feature traz o comando. So
+-- grava se a linha ainda nao existe.
+MERGE INTO INTEGRACOES_CFG C
+USING (SELECT 'ATENDIMENTO' INTEGRACAO, 'PERFIS_SUGESTAO_RESULTADO' PARAMETRO FROM DUAL) N
+   ON (C.INTEGRACAO = N.INTEGRACAO AND C.PARAMETRO = N.PARAMETRO)
+ WHEN NOT MATCHED THEN
+   INSERT (INTEGRACAO, PARAMETRO, VALOR, USUARIO)
+   VALUES (N.INTEGRACAO, N.PARAMETRO, 'N', 'SCRIPT144');
+-- fim bloco
+
+COMMIT;
+-- fim bloco
+-- <<< sugestao-perfis-exames fim
